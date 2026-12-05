@@ -11,12 +11,13 @@ import { classify, fingerprintDistance, type Fingerprint } from "../src/services
 import { nonceBound, parseTdxQuote } from "../src/services/attestor.ts";
 import { lexicalVector } from "../src/gateway/cache.ts";
 import { isEmptyCompletion, meaningfulDelta } from "../src/router/execute.ts";
-import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign as signMessage, verify as verifySignature } from "node:crypto";
 import { hash256, uint256, type Hex } from "../src/lib/hash.ts";
 import { base58Decode } from "../src/solana/constants.ts";
 import { KEY_RE, chainKeyHashOf, deriveKey, generateApiKey } from "../src/solana/keys.ts";
 import { fixtureSecretKey, solanaProductionEnv } from "./support/solana-fixtures.ts";
 import { HealthTracker } from "../src/services/health.ts";
+import { acceleratorClaim, bodyHash, checkAciReceipt, jcs, type AciGateway } from "../src/providers/aci.ts";
 
 describe("money", () => {
   test("parses decimal USD exactly into pico", () => {
@@ -405,5 +406,50 @@ describe("dev faucet guard", () => {
     // A key that is not a base58 64-byte secret key is refused before it is ever used.
     expect(() => loadConfig({ TRELLIS_ENV: "test", DEV_FAUCET: "true", SOL_RPC_URL: "http://localhost:8899", DEV_FAUCET_PRIVATE_KEY: "0x" + "92".repeat(32) })).toThrow();
     expect(() => loadConfig(solanaProductionEnv({ DEV_FAUCET: "true", SOL_RPC_URL: "http://127.0.0.1:8899", DEV_FAUCET_PRIVATE_KEY: key }))).toThrow(/DEV_FAUCET must be false in production/);
+  });
+});
+
+describe("aci/1 accelerator claim", () => {
+  // A receipt key whose seed is 32 bytes of 0x07, and a gateway that lists it.
+  const priv = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from("07".repeat(32), "hex")]), format: "der", type: "pkcs8" });
+  const pub = (createPublicKey(priv).export({ type: "spki", format: "der" }) as Buffer).subarray(12).toString("hex");
+  const g = { v: 1, keysetDigest: "sha256:" + "11".repeat(32), workloadId: null, receiptKeys: [{ key_id: "receipt-1", algo: "ed25519", public_key: pub }], notAfter: 4_000_000_000, staleAfter: null } as unknown as AciGateway;
+  const req = JSON.stringify({ model: "demo-model", messages: [{ role: "user", content: "hi" }] });
+  const res = new TextEncoder().encode('{"id":"x","choices":[]}');
+  const ex = { requestBody: req, responseBody: res, receiptId: "rcpt-1" };
+  const check = (claims: Record<string, unknown>) => {
+    const unsigned = {
+      api_version: "aci/1",
+      key_id: "receipt-1",
+      receipt_id: "rcpt-1",
+      workload_keyset_digest: g.keysetDigest,
+      model: "demo-model",
+      served_at: 1_750_000_000,
+      event_log: [
+        { type: "request.received", body_hash: bodyHash(req) },
+        { type: "upstream.verified", result: "verified", required: true, session_id: "ab".repeat(32), claims: { tee_attested: { status: "asserted" }, ...claims } },
+        { type: "response.returned", body_hash: bodyHash(res) },
+      ],
+    };
+    return checkAciReceipt({ ...unsigned, signature: signMessage(null, Buffer.from(jcs(unsigned)), priv).toString("hex") }, g, ex);
+  };
+
+  test("no_unattested_accelerators is read, and gpu_attested from a gateway that predates it", () => {
+    const renamed = check({ no_unattested_accelerators: { status: "asserted", source: "verifier_derived" } });
+    expect(renamed.receipt_verified).toBe(true);
+    expect(renamed.gpu_attested).toBe(true);
+    expect(renamed.claims.no_unattested_accelerators).toEqual({ status: "asserted", source: "verifier_derived" });
+    expect(renamed.claims.gpu_attested).toBeNull();
+    const older = check({ gpu_attested: { status: "asserted" } });
+    expect(older.gpu_attested).toBe(true);
+    expect(older.claims.no_unattested_accelerators).toBeNull();
+    expect(check({ no_unattested_accelerators: { status: "refuted" } }).gpu_attested).toBe(false);
+    expect(check({}).gpu_attested).toBe(false);
+  });
+  test("when a gateway states both, no_unattested_accelerators decides", () => {
+    expect(check({ no_unattested_accelerators: { status: "unknown" }, gpu_attested: { status: "asserted" } }).gpu_attested).toBe(false);
+    expect(check({ no_unattested_accelerators: { status: "asserted" }, gpu_attested: { status: "refuted" } }).gpu_attested).toBe(true);
+    expect(acceleratorClaim({ no_unattested_accelerators: null, gpu_attested: { status: "asserted" } })).toEqual({ status: "asserted" });
+    expect(acceleratorClaim(null)).toBeNull();
   });
 });
